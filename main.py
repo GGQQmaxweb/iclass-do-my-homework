@@ -649,15 +649,25 @@ async def submit_homework_solution(
         return False, f"Submission error: {e}", pdf_path
 
 
+EXAM_LIKE_TYPES = {"exam", "questionnaire"}
+
+
 async def generate_exam_solution(
     api: TronClassAPI,
     item: dict,
 ) -> tuple[dict, list[Question], list[Answer], str, str]:
     task_id = item["id"]
-    title = item.get("title", f"Exam #{task_id}")
+    task_type = str(item.get("type") or "exam").lower()
+    is_questionnaire = task_type == "questionnaire"
+    default_prefix = "Questionnaire" if is_questionnaire else "Exam"
+    title = item.get("title", f"{default_prefix} #{task_id}")
     course_name = item.get("course_name", "")
 
-    paper_data = await api.get_exam_questions(task_id)
+    if is_questionnaire:
+        paper_data = await api.get_questionnaire_questions(task_id)
+    else:
+        paper_data = await api.get_exam_questions(task_id)
+
     if isinstance(paper_data, dict) and "error" in paper_data:
         raise RuntimeError(paper_data["error"])
 
@@ -666,7 +676,7 @@ async def generate_exam_solution(
 
     questions = parse_questions(raw_subjects)
     if not questions:
-        raise RuntimeError("No answerable questions found in exam paper.")
+        raise RuntimeError(f"No answerable questions found in {task_type} paper.")
 
     plan = decide_paper(questions)
     answers = await answer_paper(
@@ -680,9 +690,13 @@ async def generate_exam_solution(
     canonical_summary = format_paper_canonical(questions, answers)
     qa_list = format_paper_qa(questions, answers)
     combined_summary = f"{canonical_summary}\n\n{qa_list}"
-    detailed_markdown = format_paper_detailed_markdown(title, course_name, questions, answers)
+    kind_label = "問卷" if is_questionnaire else "測驗"
+    detailed_markdown = format_paper_detailed_markdown(
+        title, course_name, questions, answers, kind_label=kind_label
+    )
 
     metadata = {
+        "task_type": task_type,
         "exam_paper_instance_id": paper_instance_id,
         "source": plan.source.value,
         "total_questions": len(questions),
@@ -699,21 +713,31 @@ async def submit_exam_solution(
     paper_instance_id: int,
     answers: list[Answer],
     resubmit_for_correct: bool = True,
+    task_type: str = "exam",
 ) -> tuple[bool, str, dict]:
+    task_type = str(task_type or "exam").lower()
+    is_questionnaire = task_type == "questionnaire"
     subjects_payload = [a.to_payload() for a in answers]
-    res = await api.submit_exam(task_id, paper_instance_id, subjects_payload, exam_finished=True)
+
+    if is_questionnaire:
+        res = await api.submit_questionnaire(task_id, paper_instance_id, subjects_payload)
+    else:
+        res = await api.submit_exam(task_id, paper_instance_id, subjects_payload, exam_finished=True)
 
     if isinstance(res, dict) and "error" in res:
         return False, res["error"], res
 
     submission_id = (res or {}).get("submission_id") or (res or {}).get("id")
     score = (res or {}).get("exam_score") or (res or {}).get("score")
-    msg = f"Exam submitted successfully! Submission ID: {submission_id}"
+    label = "Questionnaire" if is_questionnaire else "Exam"
+    msg = f"{label} submitted successfully!"
+    if submission_id is not None:
+        msg += f" Submission ID: {submission_id}"
     if score is not None:
         msg += f", Score: {score}"
 
-    # Check for retake and leaked correct answers
-    if resubmit_for_correct and (res or {}).get("allow_retake_exam") and submission_id:
+    # Check for retake and leaked correct answers (exams only)
+    if not is_questionnaire and resubmit_for_correct and (res or {}).get("allow_retake_exam") and submission_id:
         try:
             review = await api.get_exam_submission_detail(task_id, submission_id)
             correct_data = (review or {}).get("correct_answers_data", {}).get("correct_answers") or []
@@ -809,18 +833,27 @@ async def main():
             is_urgent = True
 
         if (args.homework is not None) or is_urgent:
-            if task_type == 'exam':
-                print(f"\n🧪 Processing Exam: {title} (Course: {course_name})")
+            if task_type in EXAM_LIKE_TYPES:
+                is_questionnaire = task_type == 'questionnaire'
+                icon = "📋" if is_questionnaire else "🧪"
+                label = "Questionnaire" if is_questionnaire else "Exam"
+                print(f"\n{icon} Processing {label}: {title} (Course: {course_name})")
                 try:
                     meta, questions, answers, summary, details = await generate_exam_solution(api, item)
-                    print(f"🤖 Exam AI Answers Summary:\n{summary}")
-                    success, msg, _ = await submit_exam_solution(api, task_id, meta["exam_paper_instance_id"], answers)
+                    print(f"🤖 {label} AI Answers Summary:\n{summary}")
+                    success, msg, _ = await submit_exam_solution(
+                        api,
+                        task_id,
+                        meta["exam_paper_instance_id"],
+                        answers,
+                        task_type=task_type,
+                    )
                     if success:
                         print(f"✅ {msg} for {title}")
                     else:
                         print(f"❌ {msg} for {title}")
                 except Exception as e:
-                    print(f"❌ Exam processing failed: {e}")
+                    print(f"❌ {label} processing failed: {e}")
             else:
                 print(f"\n📝 Processing Boring Homework: {title} (Course: {course_name})")
                 try:

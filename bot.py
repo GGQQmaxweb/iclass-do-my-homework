@@ -15,6 +15,7 @@ from api.auth_module import Authenticator
 from api.iclass_api import TronClassAPI
 from main import (
     BLACKLIST_COURSES,
+    EXAM_LIKE_TYPES,
     generate_homework_solution,
     submit_homework_solution,
     generate_exam_solution,
@@ -220,6 +221,10 @@ class ExamReviewView(discord.ui.View):
         self.summary = summary
         self.details_md = details_md
         self.message: Optional[discord.Message] = None
+        self.task_type = str(item.get("type") or meta.get("task_type") or "exam").lower()
+        self.is_questionnaire = self.task_type == "questionnaire"
+        if self.is_questionnaire:
+            self.confirm.label = "Confirm & Submit Questionnaire"
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
@@ -238,10 +243,12 @@ class ExamReviewView(discord.ui.View):
         if self.message:
             await self.message.edit(view=self)
 
-        status_msg = await interaction.followup.send("⏳ Submitting exam answers to TronClass...")
+        kind_en = "questionnaire" if self.is_questionnaire else "exam"
+        kind_zh = "問卷" if self.is_questionnaire else "測驗"
+        status_msg = await interaction.followup.send(f"⏳ Submitting {kind_en} answers to TronClass...")
 
         task_id = self.item["id"]
-        title = self.item.get("title", f"Exam #{task_id}")
+        title = self.item.get("title", f"{kind_en.capitalize()} #{task_id}")
         paper_instance_id = self.meta.get("exam_paper_instance_id")
 
         success, result_message, res_data = await submit_exam_solution(
@@ -249,11 +256,12 @@ class ExamReviewView(discord.ui.View):
             task_id=task_id,
             paper_instance_id=paper_instance_id,
             answers=self.answers,
-            resubmit_for_correct=True,
+            resubmit_for_correct=not self.is_questionnaire,
+            task_type=self.task_type,
         )
 
         embed = discord.Embed(
-            title=f"{'✅ 測驗提交成功' if success else '❌ 測驗提交失敗'}: {title}",
+            title=f"{f'✅ {kind_zh}提交成功' if success else f'❌ {kind_zh}提交失敗'}: {title}",
             description=result_message,
             color=discord.Color.green() if success else discord.Color.red(),
             timestamp=datetime.datetime.now(datetime.timezone.utc),
@@ -266,13 +274,18 @@ class ExamReviewView(discord.ui.View):
     async def regenerate(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
 
+        kind_en = "questionnaire" if self.is_questionnaire else "exam"
+        kind_zh = "問卷" if self.is_questionnaire else "測驗"
+        icon = "📋" if self.is_questionnaire else "🧪"
+        submit_btn_label = "Confirm & Submit Questionnaire" if self.is_questionnaire else "Confirm & Submit Exam"
+
         for child in self.children:
             child.disabled = True
         if self.message:
-            await self.message.edit(content="🤖 Regenerating exam answers with AI...", view=self)
+            await self.message.edit(content=f"🤖 Regenerating {kind_en} answers with AI...", view=self)
 
         task_id = self.item["id"]
-        title = self.item.get("title", f"Exam #{task_id}")
+        title = self.item.get("title", f"{kind_en.capitalize()} #{task_id}")
         course_name = self.item.get("course_name", "").strip()
 
         try:
@@ -287,7 +300,7 @@ class ExamReviewView(discord.ui.View):
             self.details_md = details_md
 
             embed = discord.Embed(
-                title=f"🧪 測驗解答預覽 (已重新生成): {title}",
+                title=f"{icon} {kind_zh}解答預覽 (已重新生成): {title}",
                 description=format_preview(summary),
                 color=discord.Color.purple(),
             )
@@ -295,11 +308,11 @@ class ExamReviewView(discord.ui.View):
             embed.add_field(name="Total Questions", value=f"{len(questions)} 題", inline=True)
             embed.add_field(name="Source", value=meta.get("source", "llm"), inline=True)
             embed.add_field(name="Model", value=f"`{selected_model_name}`", inline=True)
-            embed.set_footer(text="Click 'Confirm & Submit Exam' to submit, or 'Regenerate' to re-answer.")
+            embed.set_footer(text=f"Click '{submit_btn_label}' to submit, or 'Regenerate' to re-answer.")
 
             file = discord.File(
                 io.BytesIO(details_md.encode("utf-8")),
-                filename=f"exam_{task_id}_answers.md",
+                filename=f"{self.task_type}_{task_id}_answers.md",
             )
 
             for child in self.children:
@@ -325,8 +338,9 @@ class ExamReviewView(discord.ui.View):
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         for child in self.children:
             child.disabled = True
+        kind_cap = "Questionnaire" if self.is_questionnaire else "Exam"
         await interaction.response.edit_message(
-            content="🚫 Exam answering was cancelled.", embed=None, attachments=[], view=self
+            content=f"🚫 {kind_cap} answering was cancelled.", embed=None, attachments=[], view=self
         )
         self.stop()
 
@@ -342,8 +356,13 @@ class HomeworkSelect(discord.ui.Select):
         for item in todos[:25]:
             task_id = str(item["id"])
             raw_title = item.get("title", "<No Title>")
-            is_exam = item.get("type") == "exam"
-            prefix = "🧪 [測驗] " if is_exam else "📝 [作業] "
+            task_type = str(item.get("type") or "homework").lower()
+            if task_type == "exam":
+                prefix = "🧪 [測驗] "
+            elif task_type == "questionnaire":
+                prefix = "📋 [問卷] "
+            else:
+                prefix = "📝 [作業] "
             title = (prefix + raw_title)[:95]
             course = item.get("course_name", "<No Course>")[:45]
             due = item.get("end_time", "")
@@ -366,7 +385,7 @@ class HomeworkSelect(discord.ui.Select):
             )
 
         super().__init__(
-            placeholder="Select a task (homework or exam) to process...",
+            placeholder="Select a task (homework, exam, or questionnaire) to process...",
             min_values=1,
             max_values=1,
             options=options,
@@ -388,12 +407,18 @@ class HomeworkSelect(discord.ui.Select):
         await interaction.response.defer()
         title = item.get("title", f"Task #{selected_id}")
         course_name = item.get("course_name", "").strip()
-        is_exam = item.get("type") == "exam"
+        task_type = str(item.get("type") or "homework").lower()
 
-        if is_exam:
-            # --- Exam Workflow ---
+        if task_type in EXAM_LIKE_TYPES:
+            # --- Exam / Questionnaire Workflow ---
+            is_questionnaire = task_type == "questionnaire"
+            kind_en = "questionnaire" if is_questionnaire else "exam"
+            kind_zh = "問卷" if is_questionnaire else "測驗"
+            icon = "📋" if is_questionnaire else "🧪"
+            submit_btn_label = "Confirm & Submit Questionnaire" if is_questionnaire else "Confirm & Submit Exam"
+
             await interaction.edit_original_response(
-                content=f"🧪 Fetching exam questions & generating AI answers for **{title}** ({course_name})... Please wait.",
+                content=f"{icon} Fetching {kind_en} questions & generating AI answers for **{title}** ({course_name})... Please wait.",
                 view=None,
                 embed=None,
             )
@@ -405,7 +430,7 @@ class HomeworkSelect(discord.ui.Select):
                 )
 
                 embed = discord.Embed(
-                    title=f"🧪 測驗解答預覽: {title}",
+                    title=f"{icon} {kind_zh}解答預覽: {title}",
                     description=format_preview(summary),
                     color=discord.Color.purple(),
                 )
@@ -413,11 +438,11 @@ class HomeworkSelect(discord.ui.Select):
                 embed.add_field(name="Total Questions", value=f"{len(questions)} 題", inline=True)
                 embed.add_field(name="Source", value=meta.get("source", "llm"), inline=True)
                 embed.add_field(name="Model", value=f"`{selected_model_name}`", inline=True)
-                embed.set_footer(text="Click 'Confirm & Submit Exam' to submit, or 'Regenerate' to re-answer.")
+                embed.set_footer(text=f"Click '{submit_btn_label}' to submit, or 'Regenerate' to re-answer.")
 
                 file = discord.File(
                     io.BytesIO(details_md.encode("utf-8")),
-                    filename=f"exam_{selected_id}_answers.md",
+                    filename=f"{task_type}_{selected_id}_answers.md",
                 )
 
                 review_view = ExamReviewView(
@@ -441,7 +466,7 @@ class HomeworkSelect(discord.ui.Select):
             except Exception as e:
                 cancel_view = SimpleCancelView(author_id=self.author_id)
                 await interaction.edit_original_response(
-                    content=f"❌ Error generating answers for exam **{title}**: {e}",
+                    content=f"❌ Error generating answers for {kind_en} **{title}**: {e}",
                     view=cancel_view,
                 )
             return
@@ -601,8 +626,8 @@ async def handle_do_homework(interaction_or_ctx, author: discord.User | discord.
         return
 
     embed = discord.Embed(
-        title="📚 TronClass 待辦清單 (作業 & 測驗)",
-        description="請由下方選單選取欲進行的作業或測驗以自動作答與預覽：",
+        title="📚 TronClass 待辦清單 (作業 & 測驗 & 問卷)",
+        description="請由下方選單選取欲進行的作業、測驗或問卷以自動作答與預覽：",
         color=discord.Color.gold(),
         timestamp=datetime.datetime.now(datetime.timezone.utc),
     )
@@ -612,8 +637,13 @@ async def handle_do_homework(interaction_or_ctx, author: discord.User | discord.
         title = item.get("title", "<No Title>")
         course = item.get("course_name", "<No Course>")
         due = item.get("end_time", "Unknown")
-        is_exam = item.get("type") == "exam"
-        badge = "🧪 [測驗]" if is_exam else "📝 [作業]"
+        task_type = str(item.get("type") or "homework").lower()
+        if task_type == "exam":
+            badge = "🧪 [測驗]"
+        elif task_type == "questionnaire":
+            badge = "📋 [問卷]"
+        else:
+            badge = "📝 [作業]"
         embed.add_field(
             name=f"{idx}. {badge} {title}",
             value=f"**Course**: {course}\n**Due**: {due}\n**ID**: `{task_id}`",

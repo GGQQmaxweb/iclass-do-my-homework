@@ -333,11 +333,15 @@ def format_paper_qa(questions: Iterable[Question], answers: Iterable[Answer]) ->
 
 
 def format_paper_detailed_markdown(
-    title: str, course_name: str, questions: List[Question], answers: List[Answer]
+    title: str,
+    course_name: str,
+    questions: List[Question],
+    answers: List[Answer],
+    kind_label: str = "測驗",
 ) -> str:
     by_id = {a.subject_id: a for a in answers}
     lines = [
-        f"# 測驗解答清單: {title}",
+        f"# {kind_label}解答清單: {title}",
         f"**課程**: {course_name}",
         f"**總題數**: {len(questions)} 題",
         "",
