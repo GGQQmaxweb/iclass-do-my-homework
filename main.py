@@ -48,7 +48,7 @@ if GEMINI_API_KEY:
     except Exception as e:
         print(f"Failed to initialize Gemini client: {e}")
 
-def get_working_flash_model(client: genai.Client | None) -> str:
+def get_flash_model_candidates(client: genai.Client | None) -> list[str]:
     env_model = os.getenv('GEMINI_MODEL')
     if env_model:
         env_model = env_model.strip()
@@ -66,7 +66,12 @@ def get_working_flash_model(client: genai.Client | None) -> str:
     ]
 
     if not client:
-        return env_model or fallback_candidates[0]
+        candidates = list(fallback_candidates)
+        if env_model:
+            if env_model in candidates:
+                candidates.remove(env_model)
+            candidates.insert(0, env_model)
+        return candidates
 
     def model_sort_key(name: str):
         name_lower = name.lower()
@@ -118,8 +123,15 @@ def get_working_flash_model(client: genai.Client | None) -> str:
             candidates.remove(env_model)
         candidates.insert(0, env_model)
 
-    if not candidates:
-        candidates = fallback_candidates
+    return candidates or fallback_candidates
+
+
+def get_working_flash_model(client: genai.Client | None, candidates: list[str] | None = None) -> str:
+    if candidates is None:
+        candidates = get_flash_model_candidates(client)
+
+    if not client:
+        return candidates[0]
 
     # Test candidates until one succeeds
     for model_name in candidates:
@@ -143,9 +155,56 @@ def get_working_flash_model(client: genai.Client | None) -> str:
         except Exception:
             continue
 
-    return env_model or fallback_candidates[0]
+    return candidates[0]
 
-selected_model_name = get_working_flash_model(client)
+
+model_candidates = get_flash_model_candidates(client)
+selected_model_name = get_working_flash_model(client, model_candidates)
+
+SWITCHABLE_HTTP_CODES = {404, 429, 500, 502, 503, 504}
+
+
+def get_active_model() -> str:
+    return selected_model_name
+
+
+def set_selected_model(new_model: str) -> None:
+    global selected_model_name
+    if new_model and new_model != selected_model_name:
+        selected_model_name = new_model
+        print(f"⚡ Active Gemini model switched to: {selected_model_name}")
+
+
+def _ordered_models() -> list[str]:
+    ordered = [selected_model_name]
+    for m in model_candidates:
+        if m not in ordered:
+            ordered.append(m)
+    return ordered
+
+
+def generate_content_with_fallback(contents: str) -> str:
+    models = _ordered_models()
+    last_exc: Exception | None = None
+    for idx, model_name in enumerate(models):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+            )
+            if model_name != selected_model_name:
+                set_selected_model(model_name)
+            return response.text
+        except errors.APIError as e:
+            last_exc = e
+            print(f"⚠️ Gemini call failed on {model_name}: {e}")
+            if e.code in SWITCHABLE_HTTP_CODES and idx + 1 < len(models):
+                print(f"🔀 Switching model: {model_name} -> {models[idx + 1]} (HTTP {e.code})")
+                continue
+            raise
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("No Gemini models available.")
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Auto submit selected TronClass homework.')
@@ -419,11 +478,7 @@ Please provide:
 Keep suggestions concise and actionable."""
 
     try:
-        response = client.models.generate_content(
-            model=selected_model_name,
-            contents=prompt
-        )
-        return response.text
+        return await asyncio.to_thread(generate_content_with_fallback, prompt)
     except Exception as e:
         print(f"⚠ AI skill suggestion failed: {e}")
         return ''
@@ -607,12 +662,7 @@ async def generate_homework_solution(
         additional_instructions=additional_instructions
     )
 
-    response = await asyncio.to_thread(
-        client.models.generate_content,
-        model=selected_model_name,
-        contents=prompt
-    )
-    return response.text
+    return await asyncio.to_thread(generate_content_with_fallback, prompt)
 
 
 async def submit_homework_solution(
@@ -685,6 +735,8 @@ async def generate_exam_solution(
         questions=questions,
         pending_questions=list(plan.pending),
         already_decided=list(plan.answers),
+        fallback_models=_ordered_models(),
+        on_model_switch=set_selected_model,
     )
 
     canonical_summary = format_paper_canonical(questions, answers)
@@ -699,6 +751,7 @@ async def generate_exam_solution(
         "task_type": task_type,
         "exam_paper_instance_id": paper_instance_id,
         "source": plan.source.value,
+        "model": selected_model_name,
         "total_questions": len(questions),
         "replayed_count": len(plan.answers),
         "ai_count": len(plan.pending),

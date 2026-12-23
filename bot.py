@@ -21,7 +21,7 @@ from main import (
     generate_exam_solution,
     submit_exam_solution,
     strip_html,
-    selected_model_name,
+    get_active_model,
 )
 from api.quiz_models import Question, Answer
 
@@ -170,7 +170,7 @@ class HomeworkReviewView(discord.ui.View):
             )
             embed.add_field(name="Course", value=course_name or "Unknown", inline=True)
             embed.add_field(name="Task ID", value=str(task_id), inline=True)
-            embed.add_field(name="Model", value=f"`{selected_model_name}`", inline=True)
+            embed.add_field(name="Model", value=f"`{get_active_model()}`", inline=True)
             embed.add_field(name="Custom Instructions", value=self.accumulated_instructions[:1000], inline=False)
 
             file = discord.File(
@@ -307,7 +307,7 @@ class ExamReviewView(discord.ui.View):
             embed.add_field(name="Course", value=course_name or "Unknown", inline=True)
             embed.add_field(name="Total Questions", value=f"{len(questions)} 題", inline=True)
             embed.add_field(name="Source", value=meta.get("source", "llm"), inline=True)
-            embed.add_field(name="Model", value=f"`{selected_model_name}`", inline=True)
+            embed.add_field(name="Model", value=f"`{get_active_model()}`", inline=True)
             embed.set_footer(text=f"Click '{submit_btn_label}' to submit, or 'Regenerate' to re-answer.")
 
             file = discord.File(
@@ -437,7 +437,7 @@ class HomeworkSelect(discord.ui.Select):
                 embed.add_field(name="Course", value=course_name or "Unknown", inline=True)
                 embed.add_field(name="Total Questions", value=f"{len(questions)} 題", inline=True)
                 embed.add_field(name="Source", value=meta.get("source", "llm"), inline=True)
-                embed.add_field(name="Model", value=f"`{selected_model_name}`", inline=True)
+                embed.add_field(name="Model", value=f"`{get_active_model()}`", inline=True)
                 embed.set_footer(text=f"Click '{submit_btn_label}' to submit, or 'Regenerate' to re-answer.")
 
                 file = discord.File(
@@ -493,7 +493,7 @@ class HomeworkSelect(discord.ui.Select):
             )
             embed.add_field(name="Course", value=course_name or "Unknown", inline=True)
             embed.add_field(name="Task ID", value=str(selected_id), inline=True)
-            embed.add_field(name="Model", value=f"`{selected_model_name}`", inline=True)
+            embed.add_field(name="Model", value=f"`{get_active_model()}`", inline=True)
             embed.set_footer(text="Click 'Confirm & Submit' to submit, or 'Redo' to add instructions.")
 
             file = discord.File(
@@ -674,7 +674,7 @@ async def do_homework_prefix(ctx: commands.Context):
 @bot.event
 async def on_ready():
     print(f"🤖 Bot logged in as {bot.user.name} ({bot.user.id})")
-    print(f"⚡ Active Gemini Model: {selected_model_name}")
+    print(f"⚡ Active Gemini Model: {get_active_model()}")
     try:
         synced = await bot.tree.sync()
         print(f"🔄 Synced {len(synced)} application slash command(s).")

@@ -2,9 +2,10 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional, Sequence
 
 from google import genai
+from google.genai import errors
 from google.genai import types
 
 from api.quiz_engine import (
@@ -62,12 +63,26 @@ def build_question_text(question: Question) -> str:
     return "\n".join(lines)
 
 
+SWITCHABLE_HTTP_CODES = {404, 429, 500, 502, 503, 504}
+
+
+def _dedupe_models(primary: str, fallback_models: Optional[Sequence[str]] = None) -> List[str]:
+    ordered: List[str] = []
+    for name in [primary, *(fallback_models or [])]:
+        if name and name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
 async def answer_question_gemini(
     client: genai.Client,
     model_name: str,
     question: Question,
     correction: Optional[str] = None,
-) -> str:
+    fallback_models: Optional[Sequence[str]] = None,
+    model_state: Optional[dict] = None,
+    on_model_switch: Optional[Callable[[str], None]] = None,
+) -> tuple[str, bool]:
     question_text = build_question_text(question)
 
     prompt = f"{SYSTEM_PROMPT}\n\nQuestion:\n{question_text}"
@@ -78,9 +93,13 @@ async def answer_question_gemini(
             "or blanks separated by ' ||| '). Do not add explanations."
         )
 
-    def _call():
+    models = _dedupe_models(model_name, fallback_models)
+    if model_state is None:
+        model_state = {"index": 0}
+
+    def _call(active_model: str) -> str:
         response = client.models.generate_content(
-            model=model_name,
+            model=active_model,
             contents=prompt,
             config=types.GenerateContentConfig(
                 temperature=0.2,
@@ -89,12 +108,38 @@ async def answer_question_gemini(
         )
         return strip_think(response.text)
 
-    try:
-        reply = await asyncio.to_thread(_call)
-        return reply
-    except Exception as e:
-        print(f"⚠️ Gemini call failed for question {question.subject_id}: {e}")
-        return ""
+    tried = 0
+    while tried < len(models):
+        idx = model_state.get("index", 0) % len(models)
+        active_model = models[idx]
+        tried += 1
+        try:
+            reply = await asyncio.to_thread(_call, active_model)
+            return reply, False
+        except errors.APIError as e:
+            print(f"⚠️ Gemini call failed on {active_model} for question {question.subject_id}: {e}")
+            if e.code in SWITCHABLE_HTTP_CODES and tried < len(models):
+                next_idx = (idx + 1) % len(models)
+                next_model = models[next_idx]
+                model_state["index"] = next_idx
+                print(f"🔀 Switching model: {active_model} -> {next_model} (HTTP {e.code})")
+                if on_model_switch:
+                    on_model_switch(next_model)
+                continue
+            return "", True
+        except Exception as e:
+            print(f"⚠️ Gemini call failed on {active_model} for question {question.subject_id}: {e}")
+            if tried < len(models):
+                next_idx = (idx + 1) % len(models)
+                next_model = models[next_idx]
+                model_state["index"] = next_idx
+                print(f"🔀 Switching model: {active_model} -> {next_model}")
+                if on_model_switch:
+                    on_model_switch(next_model)
+                continue
+            return "", True
+
+    return "", True
 
 
 async def answer_question(
@@ -102,15 +147,36 @@ async def answer_question(
     model_name: str,
     question: Question,
     max_retries: int = 3,
+    fallback_models: Optional[Sequence[str]] = None,
+    model_state: Optional[dict] = None,
+    on_model_switch: Optional[Callable[[str], None]] = None,
 ) -> Answer:
-    reply = await answer_question_gemini(client, model_name, question)
+    reply, api_failed = await answer_question_gemini(
+        client,
+        model_name,
+        question,
+        fallback_models=fallback_models,
+        model_state=model_state,
+        on_model_switch=on_model_switch,
+    )
     answer = answer_from_llm_reply(question, reply)
 
     attempts = 0
     while not is_answered(answer) and attempts < max_retries:
         attempts += 1
+        if api_failed:
+            await asyncio.sleep(min(2 * attempts, 6))
         print(f"🔄 Retrying question {question.subject_id} (attempt {attempts})...")
-        reply = await answer_question_gemini(client, model_name, question, correction=reply or "(blank)")
+        correction = None if api_failed else (reply or "(blank)")
+        reply, api_failed = await answer_question_gemini(
+            client,
+            model_name,
+            question,
+            correction=correction,
+            fallback_models=fallback_models,
+            model_state=model_state,
+            on_model_switch=on_model_switch,
+        )
         answer = answer_from_llm_reply(question, reply)
 
     return answer
@@ -122,11 +188,21 @@ async def answer_paper(
     questions: List[Question],
     pending_questions: List[Question],
     already_decided: List[Answer],
+    fallback_models: Optional[Sequence[str]] = None,
+    on_model_switch: Optional[Callable[[str], None]] = None,
 ) -> List[Answer]:
     answers_by_id = {a.subject_id: a for a in already_decided}
+    model_state = {"index": 0}
 
     for question in pending_questions:
-        ans = await answer_question(client, model_name, question)
+        ans = await answer_question(
+            client,
+            model_name,
+            question,
+            fallback_models=fallback_models,
+            model_state=model_state,
+            on_model_switch=on_model_switch,
+        )
         answers_by_id[question.subject_id] = ans
 
     # Preserve original question ordering
